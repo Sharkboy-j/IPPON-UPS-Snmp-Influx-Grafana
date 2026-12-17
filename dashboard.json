@@ -51,7 +51,7 @@
                         "name": "ddp38pe3t92wwc"
                       },
                       "spec": {
-                        "query": "from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> last()\n  |> map(fn: (r) => ({_time: r._time, _value: float(v: r._value)}))"
+                        "query": "from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> last()\n  |> map(fn: (r) => ({_time: r._time, _value: if int(v: v.timeRangeStop) - int(v: r._time) > 10000000000 then 0 else r._value}))"
                       }
                     },
                     "refId": "A",
@@ -644,7 +644,7 @@
                         "name": "ddp38pe3t92wwc"
                       },
                       "spec": {
-                        "query": "from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsEBatteryStatus\")\n  |> last()\n  |> map(fn: (r) => ({_time: r._time, _value: float(v: r._value)}))"
+                        "query": "from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsEBatteryStatus\")\n  |> last()\n  |> map(fn: (r) => ({_time: r._time, _value: if int(v: v.timeRangeStop) - int(v: r._time) > 10000000000 then 0 else r._value}))"
                       }
                     },
                     "refId": "A",
@@ -694,35 +694,40 @@
                     {
                       "type": "value",
                       "options": {
+                        "0": {
+                          "text": "Нет данных",
+                          "color": "#687381",
+                          "index": 0
+                        },
                         "1": {
                           "text": "Неизвестно",
                           "color": "gray",
-                          "index": 0
+                          "index": 1
                         },
                         "2": {
                           "text": "Норма",
                           "color": "green",
-                          "index": 1
+                          "index": 2
                         },
                         "3": {
                           "text": "Низкий заряд",
                           "color": "orange",
-                          "index": 2
+                          "index": 3
                         },
                         "4": {
                           "text": "Разряжена",
                           "color": "red",
-                          "index": 3
+                          "index": 4
                         },
                         "5": {
                           "text": "Разряд",
                           "color": "orange",
-                          "index": 4
+                          "index": 5
                         },
                         "6": {
                           "text": "Неисправность",
                           "color": "red",
-                          "index": 5
+                          "index": 6
                         }
                       }
                     }
@@ -845,7 +850,7 @@
                         "name": "ddp38pe3t92wwc"
                       },
                       "spec": {
-                        "query": "import \"array\"\nimport \"date\"\n\nlongRange = int(v: v.timeRangeStop) - int(v: v.timeRangeStart) > 172800000000000\n\ncounter = from(bucket: \"ups\")\n  |> range(start: date.sub(d: 10s, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESecondsOnBattery\")\n  |> filter(fn: (r) => r._value > 0)\n  |> keep(columns: [\"_time\", \"_value\"])\nseed = array.from(rows: [{_time: date.sub(d: 11s, from: v.timeRangeStart), _value: 0}])\nincrements = union(tables: [counter, seed])\n  |> group()\n  |> sort(columns: [\"_time\"])\n  |> duplicate(column: \"_value\", as: \"delta\")\n  |> difference(columns: [\"delta\"], keepFirst: true)\n  |> elapsed(unit: 1ms)\n  |> filter(fn: (r) => r._time >= v.timeRangeStart)\n  |> map(fn: (r) => ({_time: r._time, _value: if (r.delta <= 0 or r.elapsed > 10000 or r.delta == r._value) and r._value <= 10 and int(v: r._time) - int(v: v.timeRangeStart) >= (r._value - 1) * 1000000000 then 1 else 0}))\navailable = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESecondsOnBattery\")\n  |> last()\n  |> map(fn: (r) => ({_time: r._time, _value: 0}))\noverview = union(tables: [available, increments])\n  |> group()\n  |> sum()\n  |> map(fn: (r) => ({_time: v.timeRangeStop, _value: r._value}))\n\nsamples = from(bucket: \"ups\")\n  |> range(start: date.sub(d: 10s, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> keep(columns: [\"_time\", \"_value\"])\n\nsteps = samples\n  |> duplicate(column: \"_value\", as: \"change\")\n  |> difference(columns: [\"change\"], keepFirst: true)\n  |> elapsed(unit: 1ms)\n  |> filter(fn: (r) => r._time >= v.timeRangeStart)\n\ndetail = steps\n  |> map(fn: (r) => ({_time: r._time, _value: if r.elapsed <= 10000 and r._value == 5 and r.change != 0 then 1 else 0}))\n  |> sum()\n  |> map(fn: (r) => ({_time: v.timeRangeStop, _value: r._value}))\n\nresult = if longRange then overview else detail\nresult"
+                        "query": "import \"array\"\nimport \"date\"\n\nlongRange = int(v: v.timeRangeStop) - int(v: v.timeRangeStart) > 172800000000000\n\ncounter = from(bucket: \"ups\")\n  |> range(start: date.sub(d: 10s, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESecondsOnBattery\")\n  |> filter(fn: (r) => r._value > 0)\n  |> keep(columns: [\"_time\", \"_value\"])\nseed = array.from(rows: [{_time: date.sub(d: 11s, from: v.timeRangeStart), _value: 0}])\nincrements = union(tables: [counter, seed])\n  |> group()\n  |> sort(columns: [\"_time\"])\n  |> duplicate(column: \"_value\", as: \"delta\")\n  |> difference(columns: [\"delta\"], keepFirst: true)\n  |> elapsed(unit: 1ms)\n  |> filter(fn: (r) => r._time >= v.timeRangeStart)\n  |> map(fn: (r) => ({_time: r._time, _value: if (r.delta <= 0 or r.elapsed > 10000 or r.delta == r._value) and r._value <= 10 and int(v: r._time) - int(v: v.timeRangeStart) >= (r._value - 1) * 1000000000 then 1 else 0}))\navailable = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESecondsOnBattery\")\n  |> last()\n  |> map(fn: (r) => ({_time: r._time, _value: 0}))\noverview = union(tables: [available, increments])\n  |> group()\n  |> sum()\n  |> map(fn: (r) => ({_time: v.timeRangeStop, _value: r._value}))\n\nsamples = from(bucket: \"ups\")\n  |> range(start: date.sub(d: 10s, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> keep(columns: [\"_time\", \"_value\"])\n\nsteps = samples\n  |> duplicate(column: \"_value\", as: \"change\")\n  |> difference(columns: [\"change\"], keepFirst: true)\n  |> elapsed(unit: 1ms)\n  |> filter(fn: (r) => r._time >= v.timeRangeStart)\n\ndetail = steps\n  |> map(fn: (r) => ({_time: r._time, _value: if r.elapsed <= 10000 and r._value == 5 and r.change != 0 and r._value - r.change != 0 then 1 else 0}))\n  |> sum()\n  |> map(fn: (r) => ({_time: v.timeRangeStop, _value: r._value}))\n\nresult = if longRange then overview else detail\nresult"
                       }
                     },
                     "refId": "A",
@@ -1308,7 +1313,7 @@
         "spec": {
           "id": 37,
           "title": "Режим работы ИБП",
-          "description": "Смена режима по исходным измерениям. Серым обозначены периоды без опроса более 10 секунд. Для периодов свыше 48 ч сохранены исходные события вне режима «Сеть», возврат сети и пропуски опроса показаны с минутной точностью.",
+          "description": "Смена режима по исходным измерениям. Серым обозначены ошибки опроса SNMP и пропуски более 10 секунд. Для периодов свыше 48 ч сохранены исходные события вне режима «Сеть», возврат сети и пропуски опроса показаны с минутной точностью.",
           "links": [],
           "data": {
             "kind": "QueryGroup",
@@ -1325,7 +1330,7 @@
                         "name": "ddp38pe3t92wwc"
                       },
                       "spec": {
-                        "query": "import \"array\"\nimport \"date\"\n\nlongRange = int(v: v.timeRangeStop) - int(v: v.timeRangeStart) > 172800000000000\n\nexceptions = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> filter(fn: (r) => r._value != 4)\n  |> keep(columns: [\"_time\", \"_value\"])\nheartbeat = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> aggregateWindow(every: 1m, fn: count, createEmpty: true)\n  |> filter(fn: (r) => r._value == 0)\n  |> map(fn: (r) => ({_time: date.sub(d: 59999ms, from: r._time), _value: 0}))\nstart = array.from(rows: [{_time: v.timeRangeStart, _value: 0}])\ninitialState = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\") |> first() |> map(fn: (r) => ({_time: if r._time < v.timeRangeStart then v.timeRangeStart else r._time, _value:r._value}))\nnormal = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> aggregateWindow(every: 1m, fn: last, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])\noverview = union(tables: [start, initialState, normal, exceptions, heartbeat])\n  |> group()\n  |> filter(fn: (r) => r._time >= v.timeRangeStart and r._time <= v.timeRangeStop)\n  |> sort(columns: [\"_time\", \"_value\"], desc:true)\n  |> unique(column: \"_time\")\n  |> sort(columns: [\"_time\"])\n  |> duplicate(column:\"_value\", as:\"change\")\n  |> difference(columns:[\"change\"],keepFirst:true)\n  |> filter(fn: (r) => (exists r.change) == false or r.change != 0)\n  |> keep(columns: [\"_time\", \"_value\"])\n\nsamples = from(bucket: \"ups\")\n  |> range(start: date.sub(d: 10s, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> keep(columns: [\"_time\", \"_value\"])\n\nsteps = samples\n  |> duplicate(column: \"_value\", as: \"change\")\n  |> difference(columns: [\"change\"], keepFirst: true)\n  |> elapsed(unit: 1ms)\n  |> filter(fn: (r) => r._time >= v.timeRangeStart)\n\ninitial = array.from(rows: [{_time: v.timeRangeStart, _value: 0}])\nfirst = samples |> first() |> map(fn: (r) => ({_time: if r._time < v.timeRangeStart then v.timeRangeStart else r._time, _value: r._value}))\nprior = samples |> filter(fn: (r) => r._time < v.timeRangeStart) |> last() |> map(fn: (r) => ({_time: v.timeRangeStart, _value: r._value}))\nchanges = steps |> filter(fn: (r) => r.change != 0 or r.elapsed > 10000) |> keep(columns: [\"_time\", \"_value\"])\ngaps = steps |> filter(fn: (r) => r.elapsed > 10000)\n  |> map(fn: (r) => ({_time: time(v: int(v: r._time) - (r.elapsed - 10000) * 1000000), _value: 0}))\nstale = samples |> last() |> filter(fn: (r) => int(v: v.timeRangeStop) - int(v: r._time) > 10000000000)\n  |> map(fn: (r) => ({_time: date.add(d: 10s, to: r._time), _value: 0}))\ndetail = union(tables: [initial, first, prior, changes, gaps, stale])\n  |> group()\n  |> sort(columns: [\"_time\", \"_value\"], desc: true)\n  |> unique(column: \"_time\")\n  |> sort(columns: [\"_time\"])\nresult = if longRange then overview else detail\nresult\n  |> toString()"
+                        "query": "import \"array\"\nimport \"date\"\n\nlongRange = int(v: v.timeRangeStop) - int(v: v.timeRangeStart) > 172800000000000\n\nexceptions = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> filter(fn: (r) => r._value != 4)\n  |> keep(columns: [\"_time\", \"_value\"])\nheartbeat = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> aggregateWindow(every: 1m, fn: count, createEmpty: true)\n  |> filter(fn: (r) => r._value == 0)\n  |> map(fn: (r) => ({_time: date.sub(d: 59999ms, from: r._time), _value: 0}))\nstart = array.from(rows: [{_time: v.timeRangeStart, _value: 0}])\ninitialState = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\") |> first() |> map(fn: (r) => ({_time: if r._time < v.timeRangeStart then v.timeRangeStart else r._time, _value:r._value}))\nnormal = from(bucket: \"ups\")\n  |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> aggregateWindow(every: 1m, fn: last, createEmpty: false)\n  |> keep(columns: [\"_time\", \"_value\"])\noverview = union(tables: [start, initialState, normal, exceptions, heartbeat])\n  |> group()\n  |> filter(fn: (r) => r._time >= v.timeRangeStart and r._time <= v.timeRangeStop)\n  |> sort(columns: [\"_time\", \"_value\"], desc:true)\n  |> unique(column: \"_time\")\n  |> sort(columns: [\"_time\"])\n  |> duplicate(column:\"_value\", as:\"change\")\n  |> difference(columns:[\"change\"],keepFirst:true)\n  |> filter(fn: (r) => (exists r.change) == false or r.change != 0)\n  |> keep(columns: [\"_time\", \"_value\"])\n\nsamples = from(bucket: \"ups\")\n  |> range(start: date.sub(d: 10s, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"ups_data\" and r._field == \"upsESystemStatus\")\n  |> keep(columns: [\"_time\", \"_value\"])\n\nsteps = samples\n  |> duplicate(column: \"_value\", as: \"change\")\n  |> difference(columns: [\"change\"], keepFirst: true)\n  |> elapsed(unit: 1ms)\n  |> filter(fn: (r) => r._time >= v.timeRangeStart)\n\ninitial = array.from(rows: [{_time: v.timeRangeStart, _value: 0}])\nfirst = samples |> first() |> filter(fn: (r) => r._time >= v.timeRangeStart)\nprior = samples |> filter(fn: (r) => r._time < v.timeRangeStart) |> last() |> map(fn: (r) => ({_time: v.timeRangeStart, _value: r._value}))\nchanges = steps |> filter(fn: (r) => r.change != 0 or r.elapsed > 10000) |> keep(columns: [\"_time\", \"_value\"])\ngaps = steps |> filter(fn: (r) => r.elapsed > 10000)\n  |> map(fn: (r) => ({_time: time(v: int(v: r._time) - (r.elapsed - 10000) * 1000000), _value: 0}))\nstale = samples |> last() |> filter(fn: (r) => int(v: v.timeRangeStop) - int(v: r._time) > 10000000000)\n  |> map(fn: (r) => ({_time: date.add(d: 10s, to: r._time), _value: 0}))\ndetail = union(tables: [initial, first, prior, changes, gaps, stale])\n  |> group()\n  |> sort(columns: [\"_time\", \"_value\"], desc: true)\n  |> unique(column: \"_time\")\n  |> sort(columns: [\"_time\"])\nresult = if longRange then overview else detail\nresult\n  |> toString()"
                       }
                     },
                     "refId": "A",

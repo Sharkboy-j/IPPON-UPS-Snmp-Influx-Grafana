@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gosnmp/gosnmp"
@@ -16,10 +17,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var (
-	client   influxdb2.Client
-	writeAPI api.WriteAPIBlocking
-)
+// В EPPC-MIB оба статуса начинаются с 1. Код 0 зарезервирован для «Нет данных».
+const statusNoData int64 = 0
 
 type Config struct {
 	SNMP struct {
@@ -34,22 +33,49 @@ type Config struct {
 	OIDs []struct {
 		OID string `yaml:"oid"`
 	} `yaml:"oids"`
-	Tnies []struct {
-		Tnie string `yaml:"tne"`
+	PositiveOnly []struct {
+		Metric string `yaml:"tne"`
 	} `yaml:"toNullIfBelowZero"`
 }
 
 func loadConfig(filename string) (*Config, error) {
-	file, err := os.Open(filename)
+	configYAML, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
 
 	config := &Config{}
-	decoder := yaml.NewDecoder(file)
-	err = decoder.Decode(config)
-	return config, err
+	if err := yaml.Unmarshal(configYAML, config); err != nil {
+		return nil, err
+	}
+	if config.SNMP.Repeat <= 0 || config.SNMP.Timeout <= 0 || config.SNMP.Retries < 0 {
+		return nil, fmt.Errorf("ожидаются положительные repeatEverySecond и timeout, retries не может быть отрицательным")
+	}
+	if len(config.OIDs) == 0 {
+		return nil, fmt.Errorf("список OID пуст")
+	}
+	return config, nil
+}
+
+func loadMetricNames(filename string) (map[string]string, error) {
+	mib, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	var oidByName map[string]string
+	if err := yaml.Unmarshal(mib, &oidByName); err != nil {
+		return nil, err
+	}
+	if len(oidByName) == 0 {
+		return nil, fmt.Errorf("пустая таблица OID")
+	}
+
+	names := make(map[string]string, len(oidByName))
+	for name, oid := range oidByName {
+		names[strings.TrimPrefix(oid, ".")] = name
+	}
+	return names, nil
 }
 
 func main() {
@@ -57,17 +83,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("Ошибка загрузки конфигурации: %v", err)
 	}
-	done := make(chan bool, 1)
-	fmt.Println("Read config: OK")
-
-	influxDBURL := os.Getenv("INFLUX_DBURL")
-	token := os.Getenv("INFLUX_TOKEN")
-	org := os.Getenv("INFLUX_ORG")
-	bucket := os.Getenv("INFLUX_BUCKET")
-
-	client = influxdb2.NewClient(influxDBURL, token)
-	writeAPI = client.WriteAPIBlocking(org, bucket)
-	fmt.Println("Influx client started")
+	names, err := loadMetricNames("mibs/EPPC-MIB.yaml")
+	if err != nil {
+		log.Fatalf("Ошибка загрузки MIB: %v", err)
+	}
 
 	var version gosnmp.SnmpVersion
 	switch config.SNMP.Version {
@@ -79,8 +98,12 @@ func main() {
 		log.Fatalf("Неподдерживаемая версия SNMP: %s", config.SNMP.Version)
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	// Настройка подключения SNMP
 	params := &gosnmp.GoSNMP{
+		Context:   ctx,
 		Target:    config.SNMP.Target,
 		Port:      config.SNMP.Port,
 		Community: config.SNMP.Community,
@@ -90,151 +113,125 @@ func main() {
 	}
 
 	// Подключение к SNMP-устройству
-	err = params.Connect()
-	if err != nil {
+	if err := params.Connect(); err != nil {
 		log.Fatalf("Ошибка подключения к SNMP-устройству: %v", err)
 	}
-	defer params.Conn.Close()
+	defer func() {
+		if err := params.Conn.Close(); err != nil {
+			log.Printf("Ошибка закрытия соединения SNMP: %v", err)
+		}
+	}()
 
-	fmt.Println("SNMP client started")
-
-	go starts(params, config)
-	<-done
-
-	fmt.Println("Exiting application.")
+	client := influxdb2.NewClient(os.Getenv("INFLUX_DBURL"), os.Getenv("INFLUX_TOKEN"))
+	defer client.Close()
+	writer := client.WriteAPIBlocking(os.Getenv("INFLUX_ORG"), os.Getenv("INFLUX_BUCKET"))
+	log.Print("Экспортёр ИБП запущен")
+	pollUPS(ctx, params, config, names, writer)
 }
 
-func starts(params *gosnmp.GoSNMP, config *Config) {
-	oidMap, err := parseAndReverseYAML("./mibs/EPPC-MIB.yaml")
-	if err != nil {
-		fmt.Println(err.Error())
-	}
-
-	fmt.Println("MIB map parsed")
-
-	for {
-		tm := time.Now()
-		toExport := make(map[string]any)
-
-		for _, oid := range config.OIDs {
-
-			variables, walkErr := params.WalkAll(oid.OID)
-			tm = time.Now()
-
-			if walkErr != nil {
-				if strings.Contains(walkErr.Error(), "request timeout (after") {
-
-					toExport["upsESystemStatus"] = 10 //shutdown
-					toExport["upsEBatteryStatus"] = 4 //batteryDepleted
-
-					go PushData(toExport, tm)
-
-					time.Sleep(time.Second * time.Duration(config.SNMP.Repeat))
-
-					break
-				}
-
-				log.Printf("Ошибка выполнения SNMP-запроса для %s: %v", oid.OID, walkErr)
-				break
-			}
-
-			for _, variable := range variables {
-				oidAdd := strings.TrimLeft(variable.Name, ".")
-				name := oidMap[oidAdd]
-				if len(name) == 0 {
-					oidAdd = oidAdd[:len(oidAdd)-2]
-					name = oidMap[oidAdd]
-				}
-				if len(name) == 0 {
-					name = oidAdd
-				}
-				//fmt.Println(fmt.Sprintf("%s => %s", name, string(variable.Value.([]byte))))
-				switch variable.Type {
-				case gosnmp.OctetString:
-					toExport[name] = string(variable.Value.([]byte))
-				case gosnmp.Integer:
-					toExport[name] = gosnmp.ToBigInt(variable.Value).Int64()
-
-				case gosnmp.Counter32, gosnmp.Gauge32, gosnmp.TimeTicks, gosnmp.Counter64:
-					toExport[name] = gosnmp.ToBigInt(variable.Value).Uint64()
-
-				case gosnmp.OpaqueFloat:
-					toExport[name] = variable.Value.(float32)
-
-				case gosnmp.OpaqueDouble:
-					toExport[name] = variable.Value.(float64)
-
-				case gosnmp.IPAddress:
-					toExport[name] = variable.Value.(string)
-
-				case gosnmp.Opaque, gosnmp.Null, gosnmp.EndOfMibView, gosnmp.NoSuchInstance, gosnmp.NoSuchObject:
-					toExport[name] = "null"
-
-				default:
-					bytes, ok := variable.Value.([]byte)
-					if ok {
-						toExport[name] = hex.EncodeToString(bytes)
-					}
-					toExport[name] = fmt.Sprintf("unknown: %v", variable.Value)
-				}
-
-			}
-
+func pollUPS(ctx context.Context, snmp *gosnmp.GoSNMP, config *Config, names map[string]string, writer api.WriteAPIBlocking) {
+	interval := time.Duration(config.SNMP.Repeat) * time.Second
+	metrics := make(map[string]any)
+	for ctx.Err() == nil {
+		clear(metrics)
+		startedAt := time.Now()
+		err := readUPS(snmp, config, names, metrics)
+		if ctx.Err() != nil {
+			return
 		}
 
-		for _, v := range config.Tnies {
-			if mapVal, ok := toExport[v.Tnie]; ok {
-				if mapVal.(int64) <= 0 {
-					delete(toExport, v.Tnie)
-				}
+		measuredAt := time.Now()
+		if err != nil {
+			log.Printf("Ошибка опроса ИБП: %v", err)
+			// Повторы SNMP могут занять несколько секунд. Отмечаем начало пропуска без частичных показаний.
+			measuredAt = startedAt
+			clear(metrics)
+			metrics["upsESystemStatus"] = statusNoData
+			metrics["upsEBatteryStatus"] = statusNoData
+		}
+
+		nextPoll := time.After(interval)
+		if len(metrics) > 0 {
+			point := influxdb2.NewPoint("ups_data", nil, metrics, measuredAt)
+			if err := writer.WritePoint(ctx, point); err != nil && ctx.Err() == nil {
+				log.Printf("Ошибка записи в InfluxDB: %v", err)
 			}
 		}
 
-		go PushData(toExport, tm)
-
-		time.Sleep(time.Second * time.Duration(config.SNMP.Repeat))
+		select {
+		case <-ctx.Done():
+			return
+		case <-nextPoll:
+		}
 	}
 }
 
-func PushData(data map[string]any, tm time.Time) {
-	p := influxdb2.NewPointWithMeasurement("ups_data")
-	p.SetTime(time.Now())
-
-	for key, value := range data {
-		p.AddField(key, value)
+func readUPS(snmp *gosnmp.GoSNMP, config *Config, names map[string]string, metrics map[string]any) error {
+	collect := func(pdu gosnmp.SnmpPDU) error {
+		name := metricName(pdu.Name, names)
+		switch pdu.Type {
+		case gosnmp.Null, gosnmp.EndOfMibView, gosnmp.NoSuchInstance, gosnmp.NoSuchObject:
+			return nil
+		case gosnmp.Integer, gosnmp.Counter32, gosnmp.Gauge32, gosnmp.TimeTicks, gosnmp.Counter64,
+			gosnmp.Uinteger32, gosnmp.OpaqueFloat, gosnmp.OpaqueDouble, gosnmp.IPAddress, gosnmp.OctetString:
+			metrics[name] = pdu.Value
+		default:
+			if raw, ok := pdu.Value.([]byte); ok {
+				metrics[name] = hex.EncodeToString(raw)
+			} else {
+				metrics[name] = fmt.Sprintf("unknown: %v", pdu.Value)
+			}
+		}
+		return nil
 	}
 
-	if len(p.FieldList()) == 0 {
-		return
+	for _, root := range config.OIDs {
+		if err := snmp.Walk(root.OID, collect); err != nil {
+			return fmt.Errorf("OID %s: %w", root.OID, err)
+		}
 	}
 
-	if err := writeAPI.WritePoint(context.Background(), p); err != nil {
-		log.Printf("Error writing point to InfluxDB: %v", err)
+	if len(metrics) == 0 {
+		return fmt.Errorf("SNMP не вернул ни одного показания")
 	}
-
+	for _, rule := range config.PositiveOnly {
+		if nonPositive(metrics[rule.Metric]) {
+			delete(metrics, rule.Metric)
+		}
+	}
+	return nil
 }
 
-func parseAndReverseYAML(filePath string) (map[string]string, error) {
-	_, err := os.Stat(filePath)
-	if os.IsNotExist(err) {
-		return nil, fmt.Errorf("error reading YAML file: %v", err)
+func metricName(oid string, names map[string]string) string {
+	oid = strings.TrimPrefix(oid, ".")
+	if name := names[oid]; name != "" {
+		return name
 	}
-
-	yamlFile, err := ioutil.ReadFile(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("error reading YAML file: %v", err)
+	if lastDot := strings.LastIndexByte(oid, '.'); lastDot > 0 {
+		if name := names[oid[:lastDot]]; name != "" {
+			return name
+		}
 	}
+	return strings.TrimSuffix(oid, ".0")
+}
 
-	var data map[string]string
-	err = yaml.Unmarshal(yamlFile, &data)
-	if err != nil {
-		return nil, fmt.Errorf("error unmarshalling YAML: %v", err)
+func nonPositive(measurement any) bool {
+	switch number := measurement.(type) {
+	case int:
+		return number <= 0
+	case int64:
+		return number <= 0
+	case uint:
+		return number == 0
+	case uint32:
+		return number == 0
+	case uint64:
+		return number == 0
+	case float32:
+		return number <= 0
+	case float64:
+		return number <= 0
+	default:
+		return false
 	}
-
-	reversedMap := make(map[string]string)
-	for key, value := range data {
-		reversedMap[value] = key
-	}
-
-	return reversedMap, nil
 }

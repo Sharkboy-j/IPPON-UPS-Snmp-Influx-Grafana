@@ -5,7 +5,6 @@ go 1.23.0
 require (
 	github.com/gosnmp/gosnmp v1.38.0
 	github.com/influxdata/influxdb-client-go/v2 v2.14.0
-	github.com/twsnmp/go-mibdb v0.0.0-20210104220414-91387072cee7
 	gopkg.in/yaml.v3 v3.0.1
 )
 
